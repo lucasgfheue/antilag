@@ -1,0 +1,104 @@
+name: Compilar mod
+
+# Se ejecuta en cada subida al repositorio y también a mano (pestaña Actions -> Run workflow).
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compilar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el repositorio
+        uses: actions/checkout@v6
+
+      # Funciona tanto si subiste los archivos sueltos como si subiste el .zip tal cual.
+      - name: Buscar el proyecto (archivos sueltos o un .zip)
+        id: proyecto
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f settings.gradle ] && [ -f build.gradle ]; then
+            DIR="."
+          else
+            BUSCAR="."
+            ZIP="$(find . -path ./.git -prune -o -type f -iname '*.zip' -print | head -n 1)"
+            if [ -n "$ZIP" ]; then
+              echo "Descomprimiendo: $ZIP"
+              rm -rf _proyecto
+              mkdir _proyecto
+              unzip -q "$ZIP" -d _proyecto
+              BUSCAR="_proyecto"
+            fi
+            AJUSTES="$(find "$BUSCAR" -path ./.git -prune -o -type f -name settings.gradle -print | head -n 1)"
+            if [ -z "$AJUSTES" ]; then
+              echo "::error::No encontré el proyecto. Sube el .zip del mod (o sus archivos) a la raíz del repositorio."
+              exit 1
+            fi
+            DIR="$(dirname "$AJUSTES")"
+          fi
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "Proyecto encontrado en: $DIR"
+
+      # Guarda lo que Gradle descarga (Forge, Minecraft...) para la próxima vez: así casi no depende de que los
+      # servidores respondan.
+      - name: Instalar Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # Si falla una descarga (a veces el servidor de Forge o el de Minecraft no responde un rato), lo vuelve a
+      # intentar solo, hasta 3 veces. Si falla igual, el error sale arriba de todo, en el resumen de la ejecución.
+      - name: Compilar con Gradle
+        working-directory: ${{ steps.proyecto.outputs.dir }}
+        shell: bash
+        env:
+          DESCARGA: "Could not (resolve|download|GET|HEAD|get resource)|timed out|Connection (reset|refused|closed)|status code (5[0-9][0-9]|429|408)|SSL|UnknownHost|SocketException|Premature end|Failed to download|No route to host|Network is unreachable|Remote host"
+        run: |
+          set -uo pipefail
+          chmod +x gradlew
+          for intento in 1 2 3; do
+            if ./gradlew build --no-daemon --stacktrace 2>&1 | tee gradle.log; then
+              exit 0
+            fi
+            if [ "$intento" -lt 3 ] && grep -qiE "$DESCARGA" gradle.log; then
+              echo "::warning::Intento $intento: falló una descarga (un servidor no respondió). Vuelvo a intentar en 60 segundos..."
+              sleep 60
+              continue
+            fi
+            break
+          done
+          {
+            awk '/^\* What went wrong:/{f=1; next} /^\* Try:/{f=0} f && NF' gradle.log | head -n 12
+            grep -E "\.java:[0-9]+: error:" gradle.log | head -n 10
+          } | while IFS= read -r linea; do
+            echo "::error title=Falló la compilación::${linea//'%'/%25}"
+          done
+          exit 1
+
+      - name: Subir el .jar (Artifacts)
+        uses: actions/upload-artifact@v6
+        with:
+          name: masfps-mod
+          path: ${{ steps.proyecto.outputs.dir }}/build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Publicar el .jar en Releases
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DIR: ${{ steps.proyecto.outputs.dir }}
+        run: |
+          JAR="$(ls "$DIR"/build/libs/*.jar | grep -v -e '-sources' -e '-javadoc' | head -n 1)"
+          gh release delete ultima --yes --cleanup-tag || true
+          gh release create ultima "$JAR" \
+            --title "Última compilación" \
+            --notes "Compilado automáticamente desde el commit ${GITHUB_SHA::7}." \
+            --target "$GITHUB_SHA"
